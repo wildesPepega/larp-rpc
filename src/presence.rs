@@ -11,12 +11,17 @@ pub struct Snapshot<'a> {
     pub title: Option<&'a str>,
     /// Title of the newest save, without its "(Autosave)" prefix.
     pub save_title: Option<&'a str>,
+    /// Story progress of the newest save, in percent.
+    pub progress: Option<u32>,
     /// When the game started, Unix seconds.
     pub started: u64,
     pub now: u64,
     pub large_image: &'a str,
     pub large_text: &'a str,
 }
+
+/// The most stars the game gives.
+const MAX_WANTED: u32 = 5;
 
 pub fn activity(s: &Snapshot) -> Value {
     let mut details = if s.now.saturating_sub(s.started) < 120 {
@@ -26,6 +31,7 @@ pub fn activity(s: &Snapshot) -> Value {
     }
     .to_string();
     let mut state = None;
+    let mut wanted = 0;
     if let Some(st) = s.state {
         details = if st.in_menu() {
             "In the menu".to_string()
@@ -41,14 +47,19 @@ pub fn activity(s: &Snapshot) -> Value {
             "Free roam".to_string()
         };
         if st.wanted > 0 {
-            state = Some(format!(
-                "Wanted level {}",
-                "★".repeat(st.wanted.min(5) as usize)
-            ));
+            // shown as a party: "Wanted level (2 of 5)"
+            wanted = st.wanted.min(MAX_WANTED);
+            state = Some("Wanted level".to_string());
         }
     }
     if state.is_none() {
-        state = s.save_title.map(|t| format!("Last mission: {t}"));
+        let chapter = s.state.and_then(|st| st.chapter);
+        state = match (chapter, s.progress) {
+            (Some(c), Some(p)) => Some(format!("Story progress: Chapter {c} ({p}%)")),
+            (Some(c), None) => Some(format!("Story progress: Chapter {c}")),
+            (None, Some(p)) => Some(format!("Story progress: {p}%")),
+            (None, None) => s.save_title.map(|t| format!("Last mission: {t}")),
+        };
     }
 
     let mut large_text = s.large_text.to_string();
@@ -72,6 +83,9 @@ pub fn activity(s: &Snapshot) -> Value {
     });
     if let Some(state) = state {
         act["state"] = fit(&state).into();
+    }
+    if wanted > 0 {
+        act["party"] = json!({ "id": "wanted", "size": [wanted, MAX_WANTED] });
     }
     act
 }
@@ -103,6 +117,7 @@ mod tests {
             vehicle: String::new(),
             clock: Some((12, 30)),
             character: 0x2FE5_AF54,
+            chapter: None,
         }
     }
 
@@ -115,6 +130,7 @@ mod tests {
             state: st,
             title,
             save_title: save,
+            progress: None,
             started: 1000,
             now: 2000,
             large_image: "logo",
@@ -135,6 +151,27 @@ mod tests {
     }
 
     #[test]
+    fn story_progress_when_not_wanted() {
+        let st = State {
+            chapter: Some(1),
+            ..state()
+        };
+        let mut s = snap(Some(&st), Some("Island Dreams"), Some("Island Dreams"));
+        s.progress = Some(20);
+        assert_eq!(activity(&s)["state"], "Story progress: Chapter 1 (20%)");
+        assert!(activity(&s).get("party").is_none());
+        s.state = None;
+        assert_eq!(activity(&s)["state"], "Story progress: 20%");
+        let wanted = State {
+            wanted: 2,
+            ..st.clone()
+        };
+        s.state = Some(&wanted);
+        assert_eq!(activity(&s)["state"], "Wanted level");
+        assert_eq!(activity(&s)["party"]["size"], json!([2, 5]));
+    }
+
+    #[test]
     fn passed_mission_is_free_roam() {
         let st = State {
             wanted: 3,
@@ -146,7 +183,8 @@ mod tests {
             Some("Island Dreams"),
         ));
         assert_eq!(a["details"], "Free roam");
-        assert_eq!(a["state"], "Wanted level ★★★");
+        assert_eq!(a["state"], "Wanted level");
+        assert_eq!(a["party"]["size"], json!([3, 5]));
     }
 
     #[test]

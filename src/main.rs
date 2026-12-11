@@ -201,10 +201,10 @@ fn watch(config_path: &std::path::Path, no_tray: bool, after_update: bool) -> Ex
         "larp-rpc {} waiting for larp.exe",
         env!("CARGO_PKG_VERSION")
     );
-    // a service cannot ask for the permission; the tray offers to get it when the game runs
+    // only a hint: a game in Steam's or umu's container (a user namespace of this user) can be
+    // read anyway; the tray offers the helper when a game turns out unreadable
     if let Some(problem) = process::access_problem().filter(|_| no_tray) {
         log!("{problem}");
-        return ExitCode::from(EXIT_CONFIG);
     }
     let shared = Arc::new(Shared::default());
     let (w_shared, w_dir) = (shared.clone(), dir.clone());
@@ -260,7 +260,7 @@ fn status(config_path: &std::path::Path) -> ExitCode {
             return ExitCode::from(EXIT_CONFIG);
         }
     };
-    let candidates = process::find();
+    let candidates = process::find(None);
     if !candidates.iter().any(|c| c.likely) {
         eprintln!("larp.exe is not running");
         return ExitCode::FAILURE;
@@ -310,7 +310,8 @@ fn status(config_path: &std::path::Path) -> ExitCode {
             "mission_title": title,
             "character": game::character_name(st.character),
             "larp_data_dir": data,
-            "latest_save": save.map(|(_, n)| n),
+            "latest_save": save.as_ref().map(|s| &s.name),
+            "story_progress": save.as_ref().and_then(|s| s.progress),
         });
         println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
         return ExitCode::SUCCESS;

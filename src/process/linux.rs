@@ -68,7 +68,7 @@ pub(crate) fn parse_maps(maps: &str) -> Vec<Region> {
     out
 }
 
-pub fn find_candidates() -> Vec<Candidate> {
+pub fn find_candidates(ancestor: Option<u32>) -> Vec<Candidate> {
     let me = std::process::id();
     let mut out = Vec::new();
     let Ok(dir) = fs::read_dir("/proc") else {
@@ -89,6 +89,9 @@ pub fn find_candidates() -> Vec<Candidate> {
             continue;
         };
         if !contains_ci(&cmdline, b"larp.exe") || !is_users_game(pid) {
+            continue;
+        }
+        if ancestor.is_some_and(|a| !descends_from(pid, a)) {
             continue;
         }
         let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
@@ -119,6 +122,33 @@ pub fn find_candidates() -> Vec<Candidate> {
         });
     }
     out
+}
+
+/// Whether `pid` is a child, grandchild, ... of `ancestor`.
+fn descends_from(mut pid: u32, ancestor: u32) -> bool {
+    for _ in 0..64 {
+        let Some(parent) = fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|s| {
+                s.rsplit_once(')')?
+                    .1
+                    .split_whitespace()
+                    .nth(1)?
+                    .parse::<u32>()
+                    .ok()
+            })
+        else {
+            return false;
+        };
+        if parent == ancestor {
+            return true;
+        }
+        if parent <= 1 {
+            return false;
+        }
+        pid = parent;
+    }
+    false
 }
 
 /// The reading helper, started on first use and again after it ended.

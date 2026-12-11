@@ -60,12 +60,15 @@ pub struct Watcher {
     saves: Option<PathBuf>,
     save_seen: Option<SystemTime>,
     save_title: Option<String>,
+    save_progress: Option<u32>,
     prev: Option<State>,
     heartbeat: u64,
     debug: Option<JoinHandle<()>>,
     seen_game: bool,
     shared: Arc<Shared>,
     update_notice: String,
+    /// `run` mode: only the launcher's own descendants count as the game.
+    only_descendants: Option<u32>,
 }
 
 /// Watches until the game and (in `run` mode) the launcher have ended, or until `shared.quit` is
@@ -79,6 +82,9 @@ pub fn run(
     // the long-running watcher keeps itself up to date; `run` only lives as long as the game
     let mut updater = launch.is_none().then(|| Updater::new(cfg.auto_update));
     let mut w = Watcher::new(cfg, state_dir, shared.clone());
+    if launch.is_some() && cfg!(target_os = "linux") {
+        w.only_descendants = Some(std::process::id());
+    }
     loop {
         if shared.quitting() {
             w.shutdown();
@@ -137,12 +143,14 @@ impl Watcher {
             saves: None,
             save_seen: None,
             save_title: None,
+            save_progress: None,
             prev: None,
             heartbeat: 0,
             debug: None,
             seen_game: false,
             shared,
             update_notice: String::new(),
+            only_descendants: None,
         };
         w.pick_saves(None);
         w
@@ -264,7 +272,7 @@ impl Watcher {
         let mut other = None;
         let mut blind = None;
         let mut waiting = None;
-        for c in process::find() {
+        for c in process::find(self.only_descendants) {
             match &c.mem {
                 Ok(mem) => match game::locate(&**mem, c.likely) {
                     Ok(Locate::Found(base)) => {
@@ -341,8 +349,9 @@ impl Watcher {
         let saves = data.map(|d| saves::saves_dir(&d)).filter(|d| d.is_dir());
         if saves.is_some() && saves != self.saves {
             let latest = saves.as_deref().and_then(saves::latest);
-            self.save_seen = latest.as_ref().map(|(t, _)| *t);
-            self.save_title = latest.map(|(_, n)| saves::plain_title(&n).to_string());
+            self.save_seen = latest.as_ref().map(|s| s.mtime);
+            self.save_progress = latest.as_ref().and_then(|s| s.progress);
+            self.save_title = latest.map(|s| saves::plain_title(&s.name).to_string());
             log!("saves: {}", saves.as_deref().unwrap().display());
             self.saves = saves;
         }
@@ -350,15 +359,17 @@ impl Watcher {
 
     fn check_saves(&mut self, now: u64) {
         let Some(dir) = &self.saves else { return };
-        let Some((mtime, name)) = saves::latest(dir) else {
+        let Some(save) = saves::latest(dir) else {
             return;
         };
-        if self.save_seen.is_some_and(|seen| mtime <= seen) {
+        if self.save_seen.is_some_and(|seen| save.mtime <= seen) {
             return;
         }
-        self.save_seen = Some(mtime);
-        self.store.trace(&json!({ "t": now, "save": name }));
-        self.save_title = Some(saves::plain_title(&name).to_string());
+        self.save_seen = Some(save.mtime);
+        self.store
+            .trace(&json!({ "t": now, "save": save.name, "progress": save.progress }));
+        self.save_progress = save.progress;
+        self.save_title = Some(saves::plain_title(&save.name).to_string());
     }
 
     /// The mission's title from the game's text (cached for this session and in missions.json).
@@ -436,6 +447,7 @@ impl Watcher {
                 state: st,
                 title,
                 save_title: self.save_title.as_deref(),
+                progress: self.save_progress,
                 started,
                 now,
                 large_image: &self.cfg.large_image,

@@ -74,9 +74,9 @@ pub struct Candidate {
     pub data_dir: Option<PathBuf>,
 }
 
-/// The candidates, `likely` ones first.
-pub fn find() -> Vec<Candidate> {
-    let mut found = find_candidates();
+/// The candidates, `likely` ones first; with `ancestor`, only its descendants (Linux).
+pub fn find(ancestor: Option<u32>) -> Vec<Candidate> {
+    let mut found = find_candidates(ancestor);
     found.sort_by_key(|c| !c.likely);
     found
 }

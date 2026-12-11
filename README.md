@@ -6,7 +6,9 @@ It sits in the tray, waits for `larp.exe`, keeps itself up to date, and shows in
 
 - the current mission by its title, in the game's language (`Mission: Island Dreams`), otherwise
   `Free roam` or `In the menu`
-- your wanted level as stars, otherwise the last mission from your newest save
+- your wanted level as a party (`Wanted level (2 of 5)`), otherwise your story progress
+  (`Story progress: Chapter 2 (20%)`): the chapter from the game's story flags, the percentage as
+  the load menu shows it for your newest save
 - the protagonist you play, Jason or Lucia, as the small image
 - the in-game time when you hover over the large image, and the time since the game started
 
@@ -75,7 +77,9 @@ available.
 ### The reading helper
 
 Most distributions set `kernel.yama.ptrace_scope = 1`. With it, only a parent of the game or a
-program with the `CAP_SYS_PTRACE` capability may read the game's memory. Giving larp-rpc itself
+program with the `CAP_SYS_PTRACE` capability may read the game's memory. A game started through
+Steam or umu (larp's `run.sh`) runs in a container whose user namespace belongs to you, and that
+is enough: larp-rpc reads it without any help. For other setups, giving larp-rpc itself
 the capability would not survive its updates (replacing a file drops its capabilities), so
 `install.sh` installs a small reading helper instead:
 `/usr/local/libexec/larp-rpc/larp-rpc-reader`, a root-owned copy of larp-rpc with

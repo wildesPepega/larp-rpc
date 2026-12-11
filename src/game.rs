@@ -17,6 +17,8 @@
 //! * Text (lookup 0xb85cf0 -> 0x37580d0 -> 0x3758400 -> 0x4ffe10): every text table lives in a
 //!   store; a table is a swiss hash map. A mission's title uses the mission hash as its label, so
 //!   titles come out in the game's language.
+//! * Story flags (the title's lookup 0x1ac6620): an open-addressing table of flag hashes, probed
+//!   from `hash & (capacity - 1)`, 0 empty. Five of them mark the story's chapters.
 
 use crate::process::{Memory, Region};
 use serde_json::{json, Value};
@@ -35,6 +37,19 @@ const PLAYER_PED: u64 = 0xAB5_6E38; // CPed*
 const CHAR_MGR: u64 = 0xA94_B7A8; // +0x148 group count, +0x150 table
 const PED_POOL: u64 = 0xABB_6918; // +0 base, +8 u32 stride
 const TEXT_STORE: u64 = 0xAB4_4380; // +0x38 base, +0x40 stride, +0x44 count, +0x60 valid bitmap
+const FLAG_CAPACITY: u64 = 0x9DF_7A28; // u32, a power of two (0 while no save is loaded)
+const FLAG_TABLE: u64 = 0x9DF_7A30; // entries of 12 bytes {u32 hash, u32, u32}
+
+/// The story flags that start chapters 2 to 6, in story order. Each one moves the game's weather
+/// to the next season (winter, late winter, spring, late spring, summer, autumn); they come from
+/// larp's weather fix, after VI-Patch's by ZiZc3, TaPiOn- and idarius.
+const CHAPTER_FLAGS: [u32; 5] = [
+    0x0161_2DBB,
+    0x63F7_F2EB,
+    0x35C1_167E,
+    0x47B0_3A5C,
+    0x9817_5B29,
+];
 
 /// Protagonists by `joaat(name)`. The names are also the Discord asset names.
 pub const CHARACTERS: [(u32, &str); 2] = [(0x257E_5BAC, "jason"), (0x2FE5_AF54, "lucia")];
@@ -71,19 +86,34 @@ pub fn locate(mem: &dyn Memory, everywhere: bool) -> io::Result<Locate> {
     let mut other = None;
     for r in regions.iter().filter(|r| r.image_start && named(r)) {
         match pe_header(mem, r.start) {
-            Some((BUILD_STAMP, BUILD_SIZE)) => return Ok(Locate::Found(r.start)),
-            Some((stamp, _)) => other = Some(stamp),
-            None => {}
+            Some((BUILD_STAMP, BUILD_SIZE)) if running_image(mem, r.start) => {
+                return Ok(Locate::Found(r.start))
+            }
+            Some((stamp, _)) if stamp != BUILD_STAMP => other = Some(stamp),
+            _ => {}
         }
     }
     if everywhere {
         for r in regions.iter().filter(|r| r.image_start && !named(r)) {
-            if pe_header(mem, r.start) == Some((BUILD_STAMP, BUILD_SIZE)) {
+            if pe_header(mem, r.start) == Some((BUILD_STAMP, BUILD_SIZE))
+                && running_image(mem, r.start)
+            {
                 return Ok(Locate::Found(r.start));
             }
         }
     }
     Ok(other.map_or(Locate::Missing, Locate::OtherBuild))
+}
+
+/// Whether the image at `base` is laid out to run: the header page zero past the headers (0x400)
+/// and code at .text (0x1000). larp also keeps a copy of just the header, and the exe file as it
+/// is on disk can be mapped too; both carry the same PE header but no live data.
+fn running_image(mem: &dyn Memory, base: u64) -> bool {
+    let (mut pad, mut code) = ([0u8; 16], [0u8; 16]);
+    mem.read(base + 0x400, &mut pad).is_ok()
+        && pad == [0; 16]
+        && mem.read(base + 0x1000, &mut code).is_ok()
+        && code != [0; 16]
 }
 
 /// (TimeDateStamp, SizeOfImage) of a PE image mapped at `addr`.
@@ -136,6 +166,8 @@ pub struct State {
     /// In-game time (hour, minute).
     pub clock: Option<(u32, u32)>,
     pub character: u32,
+    /// Story chapter, 1 to 6 (None while no save is loaded).
+    pub chapter: Option<u32>,
 }
 
 impl State {
@@ -171,6 +203,7 @@ impl State {
             "wanted": self.wanted, "health": r(self.health), "health_max": r(self.health_max),
             "vehicle": self.vehicle, "clock": self.clock_text().unwrap_or_default(),
             "char": self.character,
+            "chapter": self.chapter,
         })
     }
 }
@@ -219,6 +252,7 @@ impl Game {
             vehicle: counted(&p, 0x78, 0x3F),
             clock: (hour < 24 && minute < 60).then_some((hour, minute)),
             character: self.character(),
+            chapter: self.chapter(),
         })
     }
 
@@ -253,6 +287,38 @@ impl Game {
             }
         }
         Ok(0)
+    }
+
+    /// The story chapter: 1 plus the number of chapter flags the story has reached.
+    pub fn chapter(&self) -> Option<u32> {
+        let capacity = self.u32(self.at(FLAG_CAPACITY)).ok()?;
+        let table = self.ptr(self.at(FLAG_TABLE)).ok()?;
+        if capacity == 0 || table == 0 || !capacity.is_power_of_two() || capacity > 1 << 20 {
+            return None;
+        }
+        let mut chapter = 1;
+        for (i, &flag) in CHAPTER_FLAGS.iter().enumerate() {
+            if self.flag_set(table, capacity, flag).ok()? {
+                chapter = i as u32 + 2;
+            }
+        }
+        Some(chapter)
+    }
+
+    fn flag_set(&self, table: u64, capacity: u32, hash: u32) -> io::Result<bool> {
+        let mask = capacity - 1;
+        let mut slot = hash & mask;
+        for _ in 0..capacity {
+            let key = self.u32(table.wrapping_add(u64::from(slot) * 12))?;
+            if key == 0 {
+                return Ok(false);
+            }
+            if key == hash {
+                return Ok(true);
+            }
+            slot = (slot + 1) & mask;
+        }
+        Ok(false)
     }
 
     /// The game's text for label hash `h` in the game's language, if loaded.
@@ -339,7 +405,7 @@ mod tests {
         keep: Vec<Vec<u8>>,
     }
 
-    const LOW: u64 = CHAR_MGR;
+    const LOW: u64 = FLAG_CAPACITY;
     const HIGH: u64 = PED_POOL + 8;
 
     impl Fake {
@@ -422,6 +488,29 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_chapter_from_the_story_flags() {
+        let mut f = Fake::new();
+        f.put(FLAG_CAPACITY, &0u32.to_le_bytes());
+        assert_eq!(f.game().chapter(), None); // no save loaded
+        let capacity = 16u32;
+        let mut table = vec![0u8; capacity as usize * 12];
+        let mut add = |hash: u32| {
+            let mut slot = hash & (capacity - 1);
+            while table[slot as usize * 12..][..4] != [0; 4] {
+                slot = (slot + 1) & (capacity - 1);
+            }
+            table[slot as usize * 12..][..4].copy_from_slice(&hash.to_le_bytes());
+        };
+        add(0x1000_000B); // another flag in chapter 2's home slot (0x0161_2DBB & 15 = 11)
+        add(0x0161_2DBB);
+        add(0x63F7_F2EB);
+        let table = f.alloc(table);
+        f.put(FLAG_CAPACITY, &capacity.to_le_bytes());
+        f.put(FLAG_TABLE, &table.to_le_bytes());
+        assert_eq!(f.game().chapter(), Some(3));
+    }
+
+    #[test]
     fn finds_the_players_character() {
         let mut f = Fake::new();
         let stride = 0x40u32;
@@ -470,14 +559,17 @@ mod tests {
         put(&mut h, 0x80, b"PE\0\0");
         put(&mut h, 0x88, &BUILD_STAMP.to_le_bytes());
         put(&mut h, 0x80 + 0x18 + 0x38, &BUILD_SIZE.to_le_bytes());
-        image.write(&h);
+        image.write(0, &h);
+        // a copy of just the header (no code at .text) is not the running title
+        assert!(!matches!(locate(&*mem, true).unwrap(), Locate::Found(_)));
+        image.write(0x1000, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20]);
         match locate(&*mem, true).unwrap() {
             Locate::Found(base) => assert_eq!(base, image.addr()),
             _ => panic!("the fake title image was not found"),
         }
         // with another TimeDateStamp it is not taken for the title
         put(&mut h, 0x88, &1u32.to_le_bytes());
-        image.write(&h);
+        image.write(0, &h);
         assert!(!matches!(locate(&*mem, true).unwrap(), Locate::Found(_)));
     }
 
@@ -509,8 +601,8 @@ mod tests {
             pub fn addr(&self) -> u64 {
                 self.0 as u64
             }
-            pub fn write(&self, b: &[u8]) {
-                unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), self.0, b.len()) }
+            pub fn write(&self, at: usize, b: &[u8]) {
+                unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), self.0.add(at), b.len()) }
             }
         }
         impl Drop for Mapping {
@@ -542,8 +634,8 @@ mod tests {
             pub fn addr(&self) -> u64 {
                 self.0 as u64
             }
-            pub fn write(&self, b: &[u8]) {
-                unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), self.0, b.len()) }
+            pub fn write(&self, at: usize, b: &[u8]) {
+                unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), self.0.add(at), b.len()) }
             }
         }
         impl Drop for Mapping {

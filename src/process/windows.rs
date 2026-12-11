@@ -146,7 +146,7 @@ fn perms(protect: u32) -> Option<&'static str> {
     })
 }
 
-pub fn find_candidates() -> Vec<Candidate> {
+pub fn find_candidates(_ancestor: Option<u32>) -> Vec<Candidate> {
     let mut out = Vec::new();
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snap == INVALID_HANDLE_VALUE {
