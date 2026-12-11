@@ -19,6 +19,8 @@ pub struct Config {
     /// larp's data folder (the one holding `7952987A`). None: taken from the running game.
     pub larp_data_dir: Option<PathBuf>,
     pub trace: bool,
+    /// Look for updates every few hours and install them while no game runs.
+    pub auto_update: bool,
 }
 
 impl Config {
@@ -60,17 +62,18 @@ impl Config {
         let larp_data_dir = get("larp_data_dir", "LARP_RPC_DATA_DIR")
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        let trace = match get("trace", "LARP_RPC_TRACE").as_deref() {
-            None | Some("true" | "1" | "yes" | "on") => true,
-            Some("false" | "0" | "no" | "off") => false,
-            Some(v) => return Err(format!("trace: expected true or false, not {v:?}")),
+        let flag = |key: &str, var: &str| match get(key, var).as_deref() {
+            None | Some("true" | "1" | "yes" | "on") => Ok(true),
+            Some("false" | "0" | "no" | "off") => Ok(false),
+            Some(v) => Err(format!("{key}: expected true or false, not {v:?}")),
         };
         Ok(Config {
             app_id,
             large_image,
             large_text,
             larp_data_dir,
-            trace,
+            trace: flag("trace", "LARP_RPC_TRACE")?,
+            auto_update: flag("auto_update", "LARP_RPC_AUTO_UPDATE")?,
         })
     }
 }
@@ -197,7 +200,7 @@ mod tests {
         assert_eq!(c.large_image, "logo");
         assert_eq!(c.large_text, "Grand Theft Auto VI");
         assert_eq!(c.larp_data_dir, None);
-        assert!(c.trace);
+        assert!(c.trace && c.auto_update);
     }
 
     #[test]

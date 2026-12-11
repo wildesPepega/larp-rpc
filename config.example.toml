@@ -2,7 +2,8 @@
 #   Linux:   ~/.config/larp-rpc/config.toml
 #   Windows: %APPDATA%\larp-rpc\config.toml
 # Environment variables override the file: LARP_RPC_APP_ID, LARP_RPC_IMAGE, LARP_RPC_LARGE_TEXT,
-# LARP_RPC_DATA_DIR, LARP_RPC_TRACE.
+# LARP_RPC_DATA_DIR, LARP_RPC_TRACE,
+# LARP_RPC_AUTO_UPDATE.
 
 # Discord application whose name and images are shown. Default: the project's application, which
 # has the images "logo", "jason" and "lucia". An empty string turns Discord off (trace only).
@@ -20,3 +21,7 @@
 
 # Write trace.jsonl: what the game reports, one line per change, for diagnosing problems.
 # trace = true
+
+# Look for a new release every 6 hours and install it while no game runs. A beta version also
+# takes newer betas; a stable version only stable releases.
+# auto_update = true

@@ -13,6 +13,7 @@ mod config;
 mod debug;
 mod discord;
 mod game;
+mod http;
 mod icon;
 mod platform;
 mod presence;
@@ -21,6 +22,8 @@ mod saves;
 mod status;
 mod store;
 mod tray;
+mod update;
+mod version;
 mod watch;
 
 use config::Config;
@@ -37,6 +40,7 @@ Usage:
   larp-rpc [--config FILE] run CMD...   start CMD (the game's launcher) and watch while it runs
   larp-rpc [--config FILE] status       read the running game once and print what it shows
   larp-rpc autostart on|off             start with the desktop session (or stop doing so)
+  larp-rpc update                       install the newest release now
   larp-rpc --version | --help";
 
 /// EX_CONFIG: systemd does not restart the service for it (RestartPreventExitStatus).
@@ -47,17 +51,24 @@ enum Command {
     Run(Vec<OsString>),
     Status,
     Autostart(bool),
+    Update,
 }
 
 fn main() -> ExitCode {
+    // started from a console without redirected output: print into that console
     #[cfg(windows)]
     unsafe {
-        use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
-        AttachConsole(ATTACH_PARENT_PROCESS);
+        use windows_sys::Win32::System::Console::{
+            AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+        };
+        if GetStdHandle(STD_OUTPUT_HANDLE).is_null() {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
     }
     let mut args = std::env::args_os().skip(1);
     let mut config_path = None;
     let mut no_tray = false;
+    let mut after_update = false;
     let command = loop {
         let Some(arg) = args.next() else {
             break Command::Watch;
@@ -70,6 +81,33 @@ fn main() -> ExitCode {
                 config_path = Some(PathBuf::from(p));
             }
             Some("--no-tray") => no_tray = true,
+            Some(update::AFTER_UPDATE) => after_update = true,
+            // the reading helper (Linux), started by the main program
+            #[cfg(target_os = "linux")]
+            Some(process::reader::READER_FLAG) => {
+                let allow = process::is_users_game;
+                return match process::reader::serve(
+                    std::io::stdin().lock(),
+                    std::io::stdout(),
+                    allow,
+                ) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(_) => ExitCode::FAILURE,
+                };
+            }
+            // the icon as a PNG, for menu entries (install.sh)
+            Some("--write-icon") => {
+                let Some(p) = args.next() else {
+                    return usage_error("--write-icon needs a file");
+                };
+                return match std::fs::write(&p, icon::png(256, icon::Level::None)) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => {
+                        eprintln!("larp-rpc: {e}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
             Some("-h" | "--help" | "help") => {
                 println!(
                     "larp-rpc {}: {}\n\n{USAGE}",
@@ -86,6 +124,7 @@ fn main() -> ExitCode {
             }
             Some("watch") => break Command::Watch,
             Some("status") => break Command::Status,
+            Some("update") => break Command::Update,
             Some("run" | "--") => {
                 let mut cmd: Vec<OsString> = args.by_ref().collect();
                 if cmd.first().is_some_and(|a| a == "--") {
@@ -107,10 +146,11 @@ fn main() -> ExitCode {
     let config_path = config_path.unwrap_or_else(default_config_path);
 
     match command {
-        Command::Watch => watch(&config_path, no_tray),
+        Command::Watch => watch(&config_path, no_tray, after_update),
         Command::Run(cmd) => run(&config_path, &cmd),
         Command::Status => status(&config_path),
         Command::Autostart(on) => autostart(on),
+        Command::Update => update_now(),
     }
 }
 
@@ -133,7 +173,7 @@ fn state_dir() -> PathBuf {
     dir
 }
 
-fn watch(config_path: &std::path::Path, no_tray: bool) -> ExitCode {
+fn watch(config_path: &std::path::Path, no_tray: bool, after_update: bool) -> ExitCode {
     let cfg = match Config::load(config_path) {
         Ok(c) => c,
         Err(e) => {
@@ -141,11 +181,22 @@ fn watch(config_path: &std::path::Path, no_tray: bool) -> ExitCode {
             return ExitCode::from(EXIT_CONFIG);
         }
     };
-    let Some(_lock) = platform::InstanceLock::acquire() else {
+    // after an update the old version may still be clearing Discord: wait for it
+    let mut lock = platform::InstanceLock::acquire();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while lock.is_none() && after_update && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        lock = platform::InstanceLock::acquire();
+    }
+    let Some(_lock) = lock else {
         eprintln!("larp-rpc is already running");
         return ExitCode::SUCCESS;
     };
     let dir = state_dir();
+    if after_update {
+        update::cleanup();
+        log!("updated to {}", env!("CARGO_PKG_VERSION"));
+    }
     log!(
         "larp-rpc {} waiting for larp.exe",
         env!("CARGO_PKG_VERSION")
@@ -272,6 +323,41 @@ fn autostart(on: bool) -> ExitCode {
     match autostart::set(on) {
         Ok(msg) => {
             println!("{msg}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("larp-rpc: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn update_now() -> ExitCode {
+    let exe = match update::replaceable() {
+        Ok(e) => e,
+        Err(why) => {
+            eprintln!("larp-rpc: cannot update in place: {why}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let release = match update::latest() {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            println!("larp-rpc {} is up to date", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            eprintln!("larp-rpc: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let done = update::download(&release, &exe).and_then(|new| update::install(&new, &exe));
+    match done {
+        Ok(()) => {
+            println!(
+                "larp-rpc updated to {}; a running copy updates itself, or quit and start it again",
+                release.tag
+            );
             ExitCode::SUCCESS
         }
         Err(e) => {

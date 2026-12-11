@@ -6,12 +6,12 @@
 //! ancestor (it starts the launcher as a child subreaper, so Wine's orphaned processes stay its
 //! descendants); the systemd service needs the capability.
 
-use super::{Candidate, Memory, Region};
+use super::{reader, Candidate, Memory, Region};
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// `/proc/<pid>/mem`, opened once, and the pid for `/proc/<pid>/maps`.
 struct Proc {
@@ -36,7 +36,7 @@ impl Memory for Proc {
     }
 }
 
-fn parse_maps(maps: &str) -> Vec<Region> {
+pub(crate) fn parse_maps(maps: &str) -> Vec<Region> {
     let mut out = Vec::new();
     for line in maps.lines() {
         let mut f = line.split_ascii_whitespace();
@@ -70,7 +70,6 @@ fn parse_maps(maps: &str) -> Vec<Region> {
 
 pub fn find_candidates() -> Vec<Candidate> {
     let me = std::process::id();
-    let uid = unsafe { libc::getuid() };
     let mut out = Vec::new();
     let Ok(dir) = fs::read_dir("/proc") else {
         return out;
@@ -89,7 +88,7 @@ pub fn find_candidates() -> Vec<Candidate> {
         let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) else {
             continue;
         };
-        if !contains_ci(&cmdline, b"larp.exe") || owner(pid) != Some(uid) {
+        if !contains_ci(&cmdline, b"larp.exe") || !is_users_game(pid) {
             continue;
         }
         let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
@@ -99,12 +98,18 @@ pub fn find_candidates() -> Vec<Candidate> {
         let Some(started) = start_time(pid) else {
             continue;
         };
-        let mem = File::open(format!("/proc/{pid}/mem")).map(|mem| {
+        let mut mem = File::open(format!("/proc/{pid}/mem")).map(|mem| {
             Arc::new(Proc {
                 pid: pid.to_string(),
                 mem,
             }) as Arc<dyn Memory>
         });
+        // not allowed directly: through the reading helper, if it is installed
+        if likely && matches!(&mem, Err(e) if e.kind() == io::ErrorKind::PermissionDenied) {
+            if let Some(m) = helper().and_then(|c| c.open(pid).ok()) {
+                mem = Ok(m);
+            }
+        }
         out.push(Candidate {
             pid,
             started,
@@ -114,6 +119,47 @@ pub fn find_candidates() -> Vec<Candidate> {
         });
     }
     out
+}
+
+/// The reading helper, started on first use and again after it ended.
+fn helper() -> Option<Arc<reader::Client>> {
+    static HELPER: Mutex<Option<Arc<reader::Client>>> = Mutex::new(None);
+    let mut h = HELPER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = h.as_ref() {
+        if c.alive() {
+            return Some(c.clone());
+        }
+    }
+    *h = reader::Client::spawn().ok();
+    h.clone()
+}
+
+/// Whether `pid` belongs wholly to this user: every uid and gid is ours, and the kernel has not
+/// marked it non-dumpable (then `/proc/<pid>` belongs to root). The same rules as ptrace's own, so
+/// CAP_SYS_PTRACE (ours or the helper's) never reaches a set-id or protected process.
+pub fn is_users_game(pid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    if fs::metadata(format!("/proc/{pid}")).map(|m| m.uid()).ok() != Some(uid) {
+        return false;
+    }
+    let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return false;
+    };
+    let all = |key: &str, want: u32| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(key))
+            .is_some_and(|ids| {
+                let ids: Vec<_> = ids
+                    .split_whitespace()
+                    .map(|i| i.parse::<u32>().ok())
+                    .collect();
+                ids.len() == 4 && ids.iter().all(|i| *i == Some(want))
+            })
+    };
+    let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    all("Uid:", uid) && all("Gid:", gid) && contains_ci(&cmdline, b"larp.exe")
 }
 
 /// Whether the process `pid` that started at `started` still runs.
@@ -137,7 +183,7 @@ pub fn access_problem() -> Option<String> {
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .unwrap_or(0);
-    if scope == 0 || (scope <= 2 && has_cap_sys_ptrace()) {
+    if scope == 0 || (scope <= 2 && (has_cap_sys_ptrace() || reader::installed())) {
         return None;
     }
     let exe = std::env::current_exe().map(|p| p.display().to_string());
@@ -146,9 +192,11 @@ pub fn access_problem() -> Option<String> {
         "kernel.yama.ptrace_scope is 3: no program may read another one's memory".to_string()
     } else {
         format!(
-            "kernel.yama.ptrace_scope is {scope}, so reading the game's memory needs \
-             CAP_SYS_PTRACE: run `sudo setcap cap_sys_ptrace=ep {exe}` (or start the game \
-             through `larp-rpc run`)"
+            "kernel.yama.ptrace_scope is {scope}, so reading the game needs CAP_SYS_PTRACE: \
+             choose \"Allow reading the game\" in the tray menu, or run `sudo install -Dm755 \
+             {exe} {r} && sudo setcap cap_sys_ptrace=ep {r}` (or start the game through \
+             `larp-rpc run`)",
+            r = reader::READER_PATH
         )
     })
 }
@@ -166,17 +214,6 @@ fn has_cap_sys_ptrace() -> bool {
             u64::from_str_radix(&hex, 16).ok()
         })
         .is_some_and(|caps| caps >> CAP_SYS_PTRACE & 1 == 1)
-}
-
-fn owner(pid: u32) -> Option<u32> {
-    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    status
-        .lines()
-        .find_map(|l| l.strip_prefix("Uid:"))?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()
 }
 
 /// Start time of `pid` in Unix seconds, from `/proc/<pid>/stat` and the boot time.

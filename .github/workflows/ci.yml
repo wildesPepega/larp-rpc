@@ -34,9 +34,11 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             name: larp-rpc-linux-x86_64
+            binary: larp-rpc-x86_64-linux
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             name: larp-rpc-windows-x86_64
+            binary: larp-rpc-x86_64-windows.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -53,6 +55,7 @@ jobs:
           cp target/${{ matrix.target }}/release/larp-rpc dist/larp-rpc.service \
              config.example.toml README.md LICENSE pkg/${{ matrix.name }}/
           tar -C pkg -czf ${{ matrix.name }}.tar.gz ${{ matrix.name }}
+          cp target/${{ matrix.target }}/release/larp-rpc ${{ matrix.binary }}
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -60,12 +63,14 @@ jobs:
           New-Item -ItemType Directory pkg/${{ matrix.name }} | Out-Null
           Copy-Item target/${{ matrix.target }}/release/larp-rpc.exe, config.example.toml, README.md, LICENSE pkg/${{ matrix.name }}/
           Compress-Archive -Path pkg/${{ matrix.name }} -DestinationPath ${{ matrix.name }}.zip
+          Copy-Item target/${{ matrix.target }}/release/larp-rpc.exe ${{ matrix.binary }}
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
           path: |
             ${{ matrix.name }}.tar.gz
             ${{ matrix.name }}.zip
+            ${{ matrix.binary }}
           if-no-files-found: error
 
   release:
@@ -78,10 +83,57 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
+      - name: Checksums
+        run: |
+          sha256sum larp-rpc-linux-x86_64.tar.gz larp-rpc-windows-x86_64.zip \
+            larp-rpc-x86_64-linux larp-rpc-x86_64-windows.exe > SHA256SUMS
+          cat SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             larp-rpc-linux-x86_64.tar.gz
             larp-rpc-windows-x86_64.zip
+            larp-rpc-x86_64-linux
+            larp-rpc-x86_64-windows.exe
+            SHA256SUMS
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
+
+  # the published release, installed the way users install it
+  install:
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: install.sh
+        if: runner.os == 'Linux'
+        run: |
+          sh install.sh --tray --no-helper --no-start --version "$GITHUB_REF_NAME"
+          test "$(~/.local/bin/larp-rpc --version)" = "larp-rpc ${GITHUB_REF_NAME#v}"
+          test -f ~/.config/autostart/larp-rpc.desktop
+          test -s ~/.local/share/icons/hicolor/256x256/apps/larp-rpc.png
+          sh install.sh --uninstall
+          test ! -e ~/.local/bin/larp-rpc
+      - name: install.ps1
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./install.ps1 -NoStart -Version $env:GITHUB_REF_NAME
+          $exe = Join-Path $env:LOCALAPPDATA 'Programs\larp-rpc\larp-rpc.exe'
+          Start-Process -FilePath $exe -ArgumentList '--version' -Wait -NoNewWindow -RedirectStandardOutput version.txt
+          $v = (Get-Content version.txt -Raw).Trim()
+          if ($v -ne "larp-rpc $($env:GITHUB_REF_NAME.TrimStart('v'))") { throw "version: $v" }
+          $run = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'larp-rpc'
+          if (-not $run) { throw 'no autostart entry' }
+          & ./install.ps1 -Uninstall
+          if (Test-Path $exe) { throw 'still installed' }
+          # the one-liner form: newest release, started in the tray
+          Get-Content -Raw ./install.ps1 | Invoke-Expression
+          Start-Sleep -Seconds 3
+          if (-not (Get-Process -Name 'larp-rpc' -ErrorAction SilentlyContinue)) { throw 'not running after install' }
+          & ./install.ps1 -Uninstall

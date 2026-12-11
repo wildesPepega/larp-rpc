@@ -13,6 +13,8 @@ pub struct Status {
     pub discord: String,
     /// Linux: larp.exe runs but this program may not read it; the tray offers to fix that.
     pub need_permission: bool,
+    /// "Update v0.3.0 installs when the game is closed", or "".
+    pub update: String,
 }
 
 type Notify = Box<dyn Fn() + Send + Sync>;
@@ -25,6 +27,8 @@ pub struct Shared {
     pub paused: AtomicBool,
     /// The watcher ends (after clearing Discord) when set.
     pub quit: AtomicBool,
+    /// The user asked to look for an update now.
+    pub check_updates: AtomicBool,
 }
 
 impl Shared {

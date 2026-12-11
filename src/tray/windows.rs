@@ -27,10 +27,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_STATUS: u32 = WM_APP + 2;
+/// The watcher has ended (an update started the new version): close.
+const WM_DONE: u32 = WM_APP + 3;
 const ID_PAUSE: usize = 10;
 const ID_AUTOSTART: usize = 11;
 const ID_OPEN: usize = 12;
 const ID_QUIT: usize = 13;
+const ID_UPDATE: usize = 14;
 
 struct Ctx {
     shared: Arc<Shared>,
@@ -92,7 +95,10 @@ pub fn run(shared: Arc<Shared>, state_dir: PathBuf, watch: impl FnOnce() + Send 
     shared.on_change(Box::new(move || unsafe {
         PostMessageW(target as HWND, WM_STATUS, 0, 0);
     }));
-    *ctx.watcher.lock().unwrap() = Some(std::thread::spawn(watch));
+    *ctx.watcher.lock().unwrap() = Some(std::thread::spawn(move || {
+        watch();
+        unsafe { PostMessageW(target as HWND, WM_DONE, 0, 0) };
+    }));
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
@@ -117,6 +123,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_STATUS => {
             update_icon(hwnd, ctx, NIM_MODIFY);
+            0
+        }
+        WM_DONE => {
+            Shell_NotifyIconW(NIM_DELETE, &notify_data(hwnd));
+            DestroyWindow(hwnd);
             0
         }
         WM_DESTROY => {
@@ -191,6 +202,9 @@ fn show_menu(hwnd: HWND, ctx: &Ctx) {
         item(MF_STRING | MF_GRAYED, 0, TITLE);
         item(MF_STRING | MF_GRAYED, 0, &s.game);
         item(MF_STRING | MF_GRAYED, 0, &s.discord);
+        if !s.update.is_empty() {
+            item(MF_STRING | MF_GRAYED, 0, &s.update);
+        }
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         let check = |on: bool| if on { MF_CHECKED } else { 0 };
         item(
@@ -203,6 +217,7 @@ fn show_menu(hwnd: HWND, ctx: &Ctx) {
             ID_AUTOSTART,
             "Start with Windows",
         );
+        item(MF_STRING, ID_UPDATE, "Check for updates");
         item(MF_STRING, ID_OPEN, "Open log folder");
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         item(MF_STRING, ID_QUIT, "Quit");
@@ -233,6 +248,7 @@ fn show_menu(hwnd: HWND, ctx: &Ctx) {
             Err(e) => log!("autostart: {e}"),
         },
         ID_OPEN => open_folder(&ctx.state_dir),
+        ID_UPDATE => ctx.shared.check_updates.store(true, Ordering::SeqCst),
         ID_QUIT => {
             unsafe { Shell_NotifyIconW(NIM_DELETE, &notify_data(hwnd)) };
             ctx.shared.quit.store(true, Ordering::SeqCst);

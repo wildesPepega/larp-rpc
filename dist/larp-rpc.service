@@ -3,12 +3,12 @@ Description=Discord Rich Presence for GTA VI under larp (without a tray icon)
 Documentation=https://github.com/wildesPepega/larp-rpc
 
 [Service]
-# Needs CAP_SYS_PTRACE on the binary to read the game (see the README):
-#   sudo setcap cap_sys_ptrace=ep /usr/local/bin/larp-rpc
-ExecStart=/usr/local/bin/larp-rpc --no-tray
+# install.sh --service writes this file with the real path. Reading the game needs the reading
+# helper (see the README) when kernel.yama.ptrace_scope is 1 or 2.
+ExecStart=%h/.local/bin/larp-rpc --no-tray
 Restart=on-failure
 RestartSec=10
-# 78: a setup problem (bad config, no CAP_SYS_PTRACE); restarting does not help
+# 78: a setup problem (bad config, cannot read the game); restarting does not help
 RestartPreventExitStatus=78
 
 [Install]

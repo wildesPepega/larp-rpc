@@ -61,6 +61,9 @@ impl Tray for LarpTray {
             .into()
         };
         let mut items = vec![info(TITLE.into()), info(s.game), info(s.discord)];
+        if !s.update.is_empty() {
+            items.push(info(s.update));
+        }
         if s.need_permission {
             items.push(
                 StandardItem {
@@ -93,6 +96,17 @@ impl Tray for LarpTray {
                 activate: Box::new(|_: &mut Self| match autostart::set(!autostart::enabled()) {
                     Ok(msg) => log!("{msg}"),
                     Err(e) => log!("autostart: {e}"),
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+        items.push(
+            StandardItem {
+                label: "Check for updates".into(),
+                icon_name: "system-software-update".into(),
+                activate: Box::new(|t: &mut Self| {
+                    t.shared.check_updates.store(true, Ordering::SeqCst);
                 }),
                 ..Default::default()
             }
@@ -134,41 +148,27 @@ fn argb(size: u32, level: Level) -> Icon {
     }
 }
 
-/// Gives this executable CAP_SYS_PTRACE through a graphical password prompt (pkexec), then
-/// starts it again so the capability takes effect.
+/// Installs the reading helper (a root-owned copy of this program with CAP_SYS_PTRACE) through
+/// a graphical password prompt. The watcher picks it up on its next look at the game.
 fn grant_permission() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let setcap = ["/usr/bin/setcap", "/usr/sbin/setcap", "/sbin/setcap"]
-        .into_iter()
-        .find(|p| std::path::Path::new(p).is_file())
-        .unwrap_or("setcap");
-    log!(
-        "asking for permission: pkexec {setcap} cap_sys_ptrace=ep {}",
-        exe.display()
-    );
+    let helper = crate::process::reader::READER_PATH;
+    let script = format!("install -Dm755 \"$0\" {helper} && setcap cap_sys_ptrace=ep {helper}");
+    log!("asking for permission to install the reading helper {helper}");
     let status = std::process::Command::new("pkexec")
-        .args([setcap, "cap_sys_ptrace=ep"])
+        .args(["/bin/sh", "-c", &script])
         .arg(&exe)
         .status();
+    let by_hand = format!(
+        "in a terminal: sudo install -Dm755 {exe} {helper} && sudo setcap cap_sys_ptrace=ep {helper}",
+        exe = exe.display()
+    );
     match status {
-        Ok(s) if s.success() => {
-            log!("permission granted; restarting");
-            use std::os::unix::process::CommandExt;
-            let err = std::process::Command::new(&exe)
-                .args(std::env::args_os().skip(1))
-                .exec();
-            log!("cannot restart: {err}");
-        }
-        Ok(s) => log!(
-            "permission not granted ({s}); in a terminal: sudo setcap cap_sys_ptrace=ep {}",
-            exe.display()
-        ),
-        Err(e) => log!(
-            "cannot run pkexec ({e}); in a terminal: sudo setcap cap_sys_ptrace=ep {}",
-            exe.display()
-        ),
+        Ok(s) if s.success() => log!("reading helper installed"),
+        Ok(s) => log!("permission not granted ({s}); {by_hand}"),
+        Err(e) => log!("cannot run pkexec ({e}); {by_hand}"),
     }
 }
 

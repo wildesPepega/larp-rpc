@@ -10,9 +10,11 @@ use crate::process;
 use crate::saves;
 use crate::status::{Shared, Status};
 use crate::store::Store;
+use crate::update::{Tick, Updater};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -63,6 +65,7 @@ pub struct Watcher {
     debug: Option<JoinHandle<()>>,
     seen_game: bool,
     shared: Arc<Shared>,
+    update_notice: String,
 }
 
 /// Watches until the game and (in `run` mode) the launcher have ended, or until `shared.quit` is
@@ -73,6 +76,8 @@ pub fn run(
     mut launch: Option<Launch>,
     shared: Arc<Shared>,
 ) -> i32 {
+    // the long-running watcher keeps itself up to date; `run` only lives as long as the game
+    let mut updater = launch.is_none().then(|| Updater::new(cfg.auto_update));
     let mut w = Watcher::new(cfg, state_dir, shared.clone());
     loop {
         if shared.quitting() {
@@ -85,6 +90,15 @@ pub fn run(
         let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.poll(launched)));
         if step.is_err() {
             log!("internal error in this poll (see above); going on");
+        }
+        if let Some(u) = updater.as_mut() {
+            let check_now = shared.check_updates.swap(false, Ordering::SeqCst);
+            if let Tick::Quit = u.tick(w.session.is_none(), check_now) {
+                w.shutdown();
+                log!("the new version has started; quitting");
+                return 0;
+            }
+            w.update_notice = u.notice().to_string();
         }
         if let Some(code) = exit {
             if w.session.is_none() {
@@ -128,6 +142,7 @@ impl Watcher {
             debug: None,
             seen_game: false,
             shared,
+            update_notice: String::new(),
         };
         w.pick_saves(None);
         w
@@ -158,10 +173,12 @@ impl Watcher {
                 }
             }
         }
+        // look again while the game is starting, or while it cannot be read (the permission may
+        // come meanwhile)
         let waiting = matches!(
             self.session,
             Some(Session {
-                phase: Phase::Waiting,
+                phase: Phase::Waiting | Phase::Blind(Blind::NoAccess),
                 ..
             })
         );
@@ -237,6 +254,7 @@ impl Watcher {
             game,
             discord: discord.to_string(),
             need_permission,
+            update: self.update_notice.clone(),
         });
     }
 

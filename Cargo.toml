@@ -1,6 +1,6 @@
 [package]
 name = "larp-rpc"
-version = "0.2.0-beta.1"
+version = "0.3.0-beta.1"
 edition = "2021"
 rust-version = "1.82"
 description = "Discord Rich Presence for GTA VI (Xbox Series build) running under the larp compatibility layer"
@@ -12,6 +12,7 @@ categories = ["games"]
 
 [dependencies]
 serde_json = "1"
+sha2 = "0.10.9"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.3.8", default-features = false, features = ["blocking", "async-io"] }
@@ -32,6 +33,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_Networking_WinHttp",
 ] }
 
 [profile.release]
