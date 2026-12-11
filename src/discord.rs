@@ -72,6 +72,10 @@ impl Discord {
         }
     }
 
+    pub fn connected(&self) -> bool {
+        self.conn.is_some()
+    }
+
     /// Clears the activity and disconnects, so Discord stops showing the game at once.
     pub fn clear(&mut self) {
         if self.conn.is_some() {

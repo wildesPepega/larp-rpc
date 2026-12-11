@@ -1,5 +1,5 @@
-//! What differs between Linux and Windows outside of memory access: one instance at a time,
-//! starting the launcher in `run` mode, and (Windows) autostart and running without a console.
+//! What differs between Linux and Windows outside of memory access and the tray: one instance at
+//! a time, and starting the launcher in `run` mode.
 
 use std::ffi::OsString;
 use std::io;
@@ -157,58 +157,4 @@ pub fn run_plain(cmd: &[OsString]) -> io::Result<i32> {
         }
     }
     Ok(status.code().unwrap_or(1))
-}
-
-/// Starts this program again without a console window and with the same arguments, minus
-/// `--background`.
-#[cfg(windows)]
-pub fn relaunch_in_background(args: &[OsString]) -> io::Result<()> {
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    Command::new(std::env::current_exe()?)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-        .spawn()
-        .map(drop)
-}
-
-/// Adds or removes larp-rpc in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
-#[cfg(windows)]
-pub fn autostart(on: bool) -> io::Result<String> {
-    use windows_sys::Win32::System::Registry::{
-        RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ,
-    };
-    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
-    let name = wide("larp-rpc");
-    if on {
-        let exe = std::env::current_exe()?;
-        let cmd = format!("\"{}\" --background", exe.display());
-        let data = wide(&cmd);
-        let err = unsafe {
-            RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                key.as_ptr(),
-                name.as_ptr(),
-                REG_SZ,
-                data.as_ptr().cast(),
-                (data.len() * 2) as u32,
-            )
-        };
-        if err != 0 {
-            return Err(io::Error::from_raw_os_error(err as i32));
-        }
-        Ok(format!("larp-rpc starts with Windows: {cmd}"))
-    } else {
-        let err = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) };
-        if err != 0 && err != 2 {
-            return Err(io::Error::from_raw_os_error(err as i32));
-        }
-        Ok("larp-rpc no longer starts with Windows".to_string())
-    }
 }

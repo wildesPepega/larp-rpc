@@ -3,16 +3,19 @@
 use crate::config::Config;
 use crate::discord::Discord;
 use crate::game::{self, Game, Locate, State};
+use crate::icon::Level;
 use crate::platform::Launch;
 use crate::presence::{activity, Snapshot};
 use crate::process;
 use crate::saves;
+use crate::status::{Shared, Status};
 use crate::store::Store;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 const POLL: Duration = Duration::from_secs(3);
 /// While larp.exe runs but its title image is not mapped yet: look again this often (seconds),
@@ -26,8 +29,13 @@ enum Phase {
     Live(Game),
     /// larp.exe runs, but its title image is not mapped yet.
     Waiting,
-    /// larp.exe runs, but cannot be read (the reason was logged).
-    Blind,
+    /// larp.exe runs, but cannot be read (the details were logged).
+    Blind(Blind),
+}
+
+enum Blind {
+    NoAccess,
+    OtherBuild,
 }
 
 /// The larp process being followed.
@@ -54,13 +62,24 @@ pub struct Watcher {
     heartbeat: u64,
     debug: Option<JoinHandle<()>>,
     seen_game: bool,
+    shared: Arc<Shared>,
 }
 
-/// Watches until the game and (in `run` mode) the launcher have ended; returns the launcher's
-/// exit code. In service mode it runs until stopped.
-pub fn run(cfg: Config, state_dir: PathBuf, mut launch: Option<Launch>) -> i32 {
-    let mut w = Watcher::new(cfg, state_dir);
+/// Watches until the game and (in `run` mode) the launcher have ended, or until `shared.quit` is
+/// set; returns the launcher's exit code (0 without one).
+pub fn run(
+    cfg: Config,
+    state_dir: PathBuf,
+    mut launch: Option<Launch>,
+    shared: Arc<Shared>,
+) -> i32 {
+    let mut w = Watcher::new(cfg, state_dir, shared.clone());
     loop {
+        if shared.quitting() {
+            w.shutdown();
+            log!("quit");
+            return 0;
+        }
         let exit = launch.as_mut().and_then(Launch::poll);
         let launched = launch.as_ref().map(|l| l.started);
         let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.poll(launched)));
@@ -74,15 +93,18 @@ pub fn run(cfg: Config, state_dir: PathBuf, mut launch: Option<Launch>) -> i32 {
                 return code;
             }
         }
-        match launch.as_mut() {
-            Some(l) => l.nap(POLL),
-            None => std::thread::sleep(POLL),
+        let wake = Instant::now() + POLL;
+        while Instant::now() < wake && !shared.quitting() {
+            match launch.as_mut() {
+                Some(l) => l.nap(Duration::from_millis(100)),
+                None => std::thread::sleep(Duration::from_millis(100)),
+            }
         }
     }
 }
 
 impl Watcher {
-    fn new(cfg: Config, state_dir: PathBuf) -> Watcher {
+    fn new(cfg: Config, state_dir: PathBuf, shared: Arc<Shared>) -> Watcher {
         let dbg_dir = state_dir.join("dbg");
         let _ = std::fs::create_dir_all(&dbg_dir);
         let discord = cfg.app_id.clone().map(Discord::new);
@@ -105,6 +127,7 @@ impl Watcher {
             heartbeat: 0,
             debug: None,
             seen_game: false,
+            shared,
         };
         w.pick_saves(None);
         w
@@ -168,8 +191,53 @@ impl Watcher {
             self.learn_id(st);
             self.trace(st, title.as_deref(), now);
         }
-        self.present(st.as_ref(), title.as_deref(), launched, now);
+        let shown = self.present(st.as_ref(), title.as_deref(), launched, now);
+        self.publish(st.is_some(), shown.as_ref());
         self.serve_debug();
+    }
+
+    /// Tells the tray what is going on.
+    fn publish(&self, readable: bool, shown: Option<&Value>) {
+        let (level, game, need_permission) = match &self.session {
+            None => (Level::Waiting, "Waiting for larp.exe".to_string(), false),
+            Some(s) => match &s.phase {
+                Phase::Waiting => (Level::Waiting, "larp.exe is starting".to_string(), false),
+                Phase::Blind(Blind::NoAccess) => (
+                    Level::Problem,
+                    "No permission to read larp.exe".to_string(),
+                    process::access_problem().is_some(),
+                ),
+                Phase::Blind(Blind::OtherBuild) => {
+                    (Level::Problem, "Unsupported game build".to_string(), false)
+                }
+                Phase::Live(_) if !readable => (Level::Live, "Reading the game".to_string(), false),
+                Phase::Live(_) => {
+                    let mut line = String::from("In the game");
+                    if let Some(a) = shown {
+                        if let Some(d) = a["details"].as_str() {
+                            line = d.to_string();
+                        }
+                        if let Some(who) = a["assets"]["small_text"].as_str() {
+                            line = format!("{line} · {who}");
+                        }
+                    }
+                    (Level::Live, line, false)
+                }
+            },
+        };
+        let discord = match &self.discord {
+            None => "Discord: off",
+            Some(_) if self.shared.paused() => "Discord: paused",
+            Some(d) if d.connected() => "Discord: connected",
+            Some(_) if self.session.is_some() => "Discord: not running",
+            Some(_) => "Discord: idle",
+        };
+        self.shared.publish(Status {
+            level,
+            game,
+            discord: discord.to_string(),
+            need_permission,
+        });
     }
 
     fn find(&mut self, now: u64) {
@@ -209,13 +277,13 @@ impl Watcher {
                  supported {:#x}): showing the game without live details",
                 game::BUILD_STAMP
             ));
-            (pid, started, dir, Phase::Blind)
+            (pid, started, dir, Phase::Blind(Blind::OtherBuild))
         } else if let Some((pid, started, dir, err)) = blind {
             self.tell(format!("cannot read larp.exe (pid {pid}): {err}"));
             if let Some(hint) = process::access_problem() {
                 self.tell(hint);
             }
-            (pid, started, dir, Phase::Blind)
+            (pid, started, dir, Phase::Blind(Blind::NoAccess))
         } else if let Some((pid, started, dir)) = waiting {
             let age = now.saturating_sub(started);
             self.next_find = now + if age < 120 { LOCATE_EARLY } else { LOCATE_LATE };
@@ -331,34 +399,38 @@ impl Watcher {
         self.prev = Some(st.clone());
     }
 
+    /// Builds the activity and hands it to Discord (unless paused); returns it.
     fn present(
         &mut self,
         st: Option<&State>,
         title: Option<&str>,
         launched: Option<u64>,
         now: u64,
-    ) {
-        let Some(discord) = self.discord.as_mut() else {
-            return;
-        };
+    ) -> Option<Value> {
         let started = match (&self.session, launched) {
-            (Some(s), _) => s.started,
+            (Some(s), _) => Some(s.started),
             // run mode, before the game appears: the launch counts as the start
-            (None, Some(t)) if !self.seen_game => t,
-            _ => {
-                discord.clear();
-                return;
-            }
+            (None, Some(t)) if !self.seen_game => Some(t),
+            _ => None,
         };
-        discord.set(activity(&Snapshot {
-            state: st,
-            title,
-            save_title: self.save_title.as_deref(),
-            started,
-            now,
-            large_image: &self.cfg.large_image,
-            large_text: &self.cfg.large_text,
-        }));
+        let act = started.map(|started| {
+            activity(&Snapshot {
+                state: st,
+                title,
+                save_title: self.save_title.as_deref(),
+                started,
+                now,
+                large_image: &self.cfg.large_image,
+                large_text: &self.cfg.large_text,
+            })
+        });
+        if let Some(d) = self.discord.as_mut() {
+            match &act {
+                Some(a) if !self.shared.paused() => d.set(a.clone()),
+                _ => d.clear(),
+            }
+        }
+        act
     }
 
     fn serve_debug(&mut self) {

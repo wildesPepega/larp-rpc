@@ -1,32 +1,42 @@
 //! larp-rpc: Discord Rich Presence for GTA VI (Xbox Series build) running under the larp
 //! compatibility layer, on Linux (Wine/Proton) and Windows. It reads the game's memory, read-only,
-//! and shows the current mission, the protagonist, the wanted level and the in-game time.
+//! and shows the current mission, the protagonist, the wanted level and the in-game time. By
+//! default it sits in the tray and waits for larp.exe.
+
+// a tray program: no console window (the CLI commands attach to the one they are started from)
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 #[macro_use]
 mod log;
+mod autostart;
 mod config;
 mod debug;
 mod discord;
 mod game;
+mod icon;
 mod platform;
 mod presence;
 mod process;
 mod saves;
+mod status;
 mod store;
+mod tray;
 mod watch;
 
 use config::Config;
+use status::Shared;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 const USAGE: &str = "\
 Usage:
-  larp-rpc [--config FILE]              watch for the game and keep Discord current
+  larp-rpc [--config FILE]              sit in the tray, wait for the game, keep Discord current
+  larp-rpc [--config FILE] --no-tray    the same without a tray icon (for a service)
   larp-rpc [--config FILE] run CMD...   start CMD (the game's launcher) and watch while it runs
   larp-rpc [--config FILE] status       read the running game once and print what it shows
-  larp-rpc autostart on|off             Windows: start with Windows, without a console window
-  larp-rpc --background                 Windows: watch without a console window
+  larp-rpc autostart on|off             start with the desktop session (or stop doing so)
   larp-rpc --version | --help";
 
 /// EX_CONFIG: systemd does not restart the service for it (RestartPreventExitStatus).
@@ -40,10 +50,14 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
     let mut args = std::env::args_os().skip(1);
     let mut config_path = None;
-    let mut background = false;
-    let mut passed = Vec::new(); // what a background relaunch gets
+    let mut no_tray = false;
     let command = loop {
         let Some(arg) = args.next() else {
             break Command::Watch;
@@ -53,10 +67,9 @@ fn main() -> ExitCode {
                 let Some(p) = args.next() else {
                     return usage_error("--config needs a file");
                 };
-                passed.extend([arg, p.clone()]);
                 config_path = Some(PathBuf::from(p));
             }
-            Some("--background") => background = true,
+            Some("--no-tray") => no_tray = true,
             Some("-h" | "--help" | "help") => {
                 println!(
                     "larp-rpc {}: {}\n\n{USAGE}",
@@ -94,7 +107,7 @@ fn main() -> ExitCode {
     let config_path = config_path.unwrap_or_else(default_config_path);
 
     match command {
-        Command::Watch => watch(&config_path, background, passed),
+        Command::Watch => watch(&config_path, no_tray),
         Command::Run(cmd) => run(&config_path, &cmd),
         Command::Status => status(&config_path),
         Command::Autostart(on) => autostart(on),
@@ -120,23 +133,7 @@ fn state_dir() -> PathBuf {
     dir
 }
 
-fn watch(config_path: &std::path::Path, background: bool, passed: Vec<OsString>) -> ExitCode {
-    if background {
-        #[cfg(windows)]
-        return match platform::relaunch_in_background(&passed) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("larp-rpc: cannot start in the background: {e}");
-                ExitCode::FAILURE
-            }
-        };
-        #[cfg(not(windows))]
-        {
-            let _ = passed;
-            return usage_error("--background is for Windows; on Linux use the systemd service");
-        }
-    }
-    let _ = passed;
+fn watch(config_path: &std::path::Path, no_tray: bool) -> ExitCode {
     let cfg = match Config::load(config_path) {
         Ok(c) => c,
         Err(e) => {
@@ -149,15 +146,25 @@ fn watch(config_path: &std::path::Path, background: bool, passed: Vec<OsString>)
         return ExitCode::SUCCESS;
     };
     let dir = state_dir();
-    if let Some(problem) = process::access_problem() {
+    log!(
+        "larp-rpc {} waiting for larp.exe",
+        env!("CARGO_PKG_VERSION")
+    );
+    // a service cannot ask for the permission; the tray offers to get it when the game runs
+    if let Some(problem) = process::access_problem().filter(|_| no_tray) {
         log!("{problem}");
         return ExitCode::from(EXIT_CONFIG);
     }
-    log!(
-        "larp-rpc {} watching for larp.exe",
-        env!("CARGO_PKG_VERSION")
-    );
-    watch::run(cfg, dir, None);
+    let shared = Arc::new(Shared::default());
+    let (w_shared, w_dir) = (shared.clone(), dir.clone());
+    let watch = move || {
+        watch::run(cfg, w_dir, None, w_shared);
+    };
+    if no_tray {
+        watch();
+    } else {
+        tray::run(shared, dir, watch);
+    }
     ExitCode::SUCCESS
 }
 
@@ -186,7 +193,12 @@ fn run(config_path: &std::path::Path, cmd: &[OsString]) -> ExitCode {
         }
     };
     log!("larp-rpc {} started {cmd:?}", env!("CARGO_PKG_VERSION"));
-    code(watch::run(cfg, dir, Some(launch)))
+    code(watch::run(
+        cfg,
+        dir,
+        Some(launch),
+        Arc::new(Shared::default()),
+    ))
 }
 
 fn status(config_path: &std::path::Path) -> ExitCode {
@@ -257,8 +269,7 @@ fn status(config_path: &std::path::Path) -> ExitCode {
 }
 
 fn autostart(on: bool) -> ExitCode {
-    #[cfg(windows)]
-    return match platform::autostart(on) {
+    match autostart::set(on) {
         Ok(msg) => {
             println!("{msg}");
             ExitCode::SUCCESS
@@ -267,14 +278,5 @@ fn autostart(on: bool) -> ExitCode {
             eprintln!("larp-rpc: {e}");
             ExitCode::FAILURE
         }
-    };
-    #[cfg(not(windows))]
-    {
-        let _ = on;
-        eprintln!(
-            "On Linux, larp-rpc starts as a systemd user service:\n  \
-             systemctl --user enable --now larp-rpc.service   (or disable --now)"
-        );
-        ExitCode::from(2)
     }
 }
