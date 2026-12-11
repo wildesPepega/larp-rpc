@@ -1,0 +1,22 @@
+# larp-rpc configuration. Every key is optional.
+#   Linux:   ~/.config/larp-rpc/config.toml
+#   Windows: %APPDATA%\larp-rpc\config.toml
+# Environment variables override the file: LARP_RPC_APP_ID, LARP_RPC_IMAGE, LARP_RPC_LARGE_TEXT,
+# LARP_RPC_DATA_DIR, LARP_RPC_TRACE.
+
+# Discord application whose name and images are shown. Default: the project's application, which
+# has the images "logo", "jason" and "lucia". An empty string turns Discord off (trace only).
+# discord_app_id = "1580452327444447264"
+
+# Large image: an art asset name of the application, or an https URL.
+# large_image = "logo"
+
+# Hover text of the large image; the in-game time is appended.
+# large_text = "Grand Theft Auto VI"
+
+# larp's data folder (the one that holds 7952987A). Default: taken from the running game.
+# larp_data_dir = "/home/me/.local/share/larp/data"
+# larp_data_dir = 'C:\Games\Larp\data'
+
+# Write trace.jsonl: what the game reports, one line per change, for diagnosing problems.
+# trace = true
