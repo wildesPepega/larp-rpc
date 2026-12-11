@@ -6,7 +6,7 @@ It sits in the tray, waits for `larp.exe`, keeps itself up to date, and shows in
 
 - the current mission by its title, in the game's language (`Mission: Island Dreams`), otherwise
   `Free roam` or `In the menu`
-- your wanted level as a party (`Wanted level (2 of 5)`), otherwise your story progress
+- your wanted level as a party (`Wanted level (2 of 6)`), otherwise your story progress
   (`Story progress: Chapter 2 (20%)`): the chapter from the game's story flags, the percentage as
   the load menu shows it for your newest save
 - the protagonist you play, Jason or Lucia, as the small image

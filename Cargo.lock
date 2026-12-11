@@ -498,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "larp-rpc"
-version = "0.3.0-beta.2"
+version = "0.3.0-beta.3"
 dependencies = [
  "embed-resource",
  "ksni",

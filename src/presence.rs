@@ -21,7 +21,7 @@ pub struct Snapshot<'a> {
 }
 
 /// The most stars the game gives.
-const MAX_WANTED: u32 = 5;
+const MAX_WANTED: u32 = 6;
 
 pub fn activity(s: &Snapshot) -> Value {
     let mut details = if s.now.saturating_sub(s.started) < 120 {
@@ -47,7 +47,7 @@ pub fn activity(s: &Snapshot) -> Value {
             "Free roam".to_string()
         };
         if st.wanted > 0 {
-            // shown as a party: "Wanted level (2 of 5)"
+            // shown as a party: "Wanted level (2 of 6)"
             wanted = st.wanted.min(MAX_WANTED);
             state = Some("Wanted level".to_string());
         }
@@ -168,7 +168,7 @@ mod tests {
         };
         s.state = Some(&wanted);
         assert_eq!(activity(&s)["state"], "Wanted level");
-        assert_eq!(activity(&s)["party"]["size"], json!([2, 5]));
+        assert_eq!(activity(&s)["party"]["size"], json!([2, 6]));
     }
 
     #[test]
@@ -184,7 +184,7 @@ mod tests {
         ));
         assert_eq!(a["details"], "Free roam");
         assert_eq!(a["state"], "Wanted level");
-        assert_eq!(a["party"]["size"], json!([3, 5]));
+        assert_eq!(a["party"]["size"], json!([3, 6]));
     }
 
     #[test]

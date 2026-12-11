@@ -1,6 +1,6 @@
 [package]
 name = "larp-rpc"
-version = "0.3.0-beta.2"
+version = "0.3.0-beta.3"
 edition = "2021"
 rust-version = "1.82"
 description = "Discord Rich Presence for GTA VI (Xbox Series build) running under the larp compatibility layer"
